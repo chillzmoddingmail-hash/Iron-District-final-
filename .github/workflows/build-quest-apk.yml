@@ -1,0 +1,91 @@
+name: Build Quest APK
+on:
+  workflow_dispatch:
+    inputs:
+      site_url:
+        description: "Your game's web address, e.g. https://your-site.netlify.app"
+        required: true
+      version_code:
+        description: "Build number. Start at 1, add 1 for every new upload"
+        required: true
+        default: "1"
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SITE_URL: ${{ inputs.site_url }}
+      VERSION_CODE: ${{ inputs.version_code }}
+      PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check settings and site
+        run: |
+          [ ${#PASS} -ge 6 ] || { echo "::error::Add a repository secret named KEYSTORE_PASSWORD (6+ characters)"; exit 1; }
+          if [ ! -f android.keystore ] && [ "$VERSION_CODE" != "1" ]; then
+            echo "::error::Upload your saved android.keystore to the repository first"; exit 1
+          fi
+          curl -fsSL "${SITE_URL%/}/manifest.json" > /dev/null
+
+      - name: Create Android project
+        run: |
+          mkdir "$RUNNER_TEMP/tool" && cd "$RUNNER_TEMP/tool"
+          npm install --no-audit --no-fund @meta-quest/bubblewrap-core@1.24.1
+          cat > gen.js <<'JS'
+          const core = require('@meta-quest/bubblewrap-core');
+          (async () => {
+            const site = new URL('/', process.env.SITE_URL);
+            const m = await core.TwaManifest.fromWebManifest(new URL('manifest.json', site).toString());
+            Object.assign(m, {
+              packageId: 'com.irondistrict.play',
+              isMetaQuest: true,
+              horizonOSAppMode: 'immersive',
+              minSdkVersion: 32,
+              appVersionCode: Number(process.env.VERSION_CODE),
+              appVersionName: '1.0.' + process.env.VERSION_CODE,
+              enableNotifications: false,
+              enableMicrophone: true,
+            });
+            await new core.TwaGenerator().createTwaProject(process.argv[2], m, new core.ConsoleLog('gen'));
+          })().catch(e => { console.error(e); process.exit(1); });
+          JS
+          node gen.js "$RUNNER_TEMP/app"
+
+      - name: Target Android 14 (API 34) and build
+        run: |
+          cd "$RUNNER_TEMP/app"
+          sed -i -E 's/(compileSdkVersion) 32/\1 34/; s/(targetSdkVersion) 32/\1 34/' app/build.gradle
+          grep -q 'targetSdkVersion 34' app/build.gradle
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+
+      - name: Sign and check
+        run: |
+          mkdir out
+          if [ -f android.keystore ]; then cp android.keystore out/; else
+            keytool -genkeypair -keystore out/android.keystore -alias android -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass:env PASS -keypass:env PASS -dname "CN=Iron District"
+          fi
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$BT/zipalign" -p 4 "$RUNNER_TEMP"/app/app/build/outputs/apk/release/*-unsigned.apk aligned.apk
+          "$BT/apksigner" sign --ks out/android.keystore --ks-key-alias android --ks-pass env:PASS \
+            --key-pass env:PASS --out out/IronDistrict-quest.apk aligned.apk
+          rm -f out/*.idsig
+          "$BT/apksigner" verify --verbose out/IronDistrict-quest.apk
+          "$BT/aapt2" dump badging out/IronDistrict-quest.apk
+          SHA=$(keytool -list -v -keystore out/android.keystore -alias android -storepass:env PASS | awk '/SHA256:/{print $2; exit}')
+          printf '[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"com.irondistrict.play","sha256_cert_fingerprints":["%s"]}}]\n' "$SHA" > out/assetlinks.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iron-district-quest
+          path: out/
